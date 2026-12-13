@@ -12,19 +12,18 @@ import { execFile } from "node:child_process";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
-import { getSelectListTheme, getSettingsListTheme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveEffectivePeerId } from "./shared/workspace-peer.mjs";
 import { PI_SETTING_KEYS } from "./lib/pi-settings.mjs";
-import {
-  Container,
-  SelectList,
-  SettingsList,
-  Text,
-  matchesKey,
-  truncateToWidth,
-  type Component,
-  type SettingItem,
-} from "@earendil-works/pi-tui";
+
+type SettingItem = {
+  id: string;
+  label: string;
+  currentValue: string;
+  description?: string;
+  values?: string[];
+  presets?: number[];
+};
 
 import {
   DEFAULT_DEBUG_LOG_PATH,
@@ -73,11 +72,8 @@ export interface VikingSettingsOptions {
 }
 
 interface PageContext {
-  ctx: any;
+  ctx: ExtensionContext;
   opts: VikingSettingsOptions;
-  theme: any;
-  tui: any;
-  refreshHeader: () => void;
 }
 
 interface SectionSpec {
@@ -102,29 +98,6 @@ function sectionItems(items: Array<Omit<SettingItem, "id"> & { id: ItemId }>): S
   return items;
 }
 
-/**
- * Replace SettingsList's "Enter/Space to change" hint, which is wrong for the
- * read-only Diagnostics rows and for sections where Enter opens a submenu.
- * The wrapped component sees the section submenu's lines too, so one wrapper
- * covers both levels.
- */
-function withHint(component: Component, theme: any, hint: string): Component {
-  return {
-    render(width: number) {
-      const replacement = truncateToWidth(theme.fg("dim", hint), width);
-      return component.render(width).map((line) =>
-        line.includes("Type to search") || line.includes("Enter/Space to change")
-          ? replacement
-          : line,
-      );
-    },
-    invalidate: () => component.invalidate(),
-    handleInput: (data: string) => component.handleInput?.(data),
-    handleMouse: (event: any) => component.handleMouse?.(event),
-    wantsKeyRelease: component.wantsKeyRelease,
-  };
-}
-
 const RECALL_INJECT_DESC =
   "Session only. When off, no <openviking-context> block (recall, profile, archive overview) " +
   "is injected into prompts. Capture and context takeover keep running.";
@@ -144,21 +117,8 @@ function presetsWithCurrent(currentValue: string, defaults: number[]): number[] 
   return [...set].sort((a, b) => a - b);
 }
 
-function numericSubmenu(defaults: number[], unit = ""): SettingItem["submenu"] {
-  return (currentValue, done) => {
-    const values = presetsWithCurrent(currentValue, defaults);
-    const items = values.map((value) => ({
-      value: String(value),
-      label: `${value.toLocaleString("en-US")}${unit ? ` ${unit}` : ""}`,
-    }));
-    const list = new SelectList(items, Math.min(items.length, 12), getSelectListTheme());
-    const current = Number(currentValue);
-    const index = values.findIndex((value) => value === current);
-    if (index >= 0) list.setSelectedIndex(index);
-    list.onSelect = (item) => done(item.value);
-    list.onCancel = () => done();
-    return list;
-  };
+function numericSubmenu(defaults: number[], _unit = ""): number[] {
+  return defaults;
 }
 
 function infoItem<Id extends ItemId>(
@@ -168,41 +128,6 @@ function infoItem<Id extends ItemId>(
   description = "Read-only.",
 ): Omit<SettingItem, "id"> & { id: Id } {
   return { id, label, currentValue: value, description };
-}
-
-/** One top-level row; opening it shows the section's own settings list. */
-function sectionItem(spec: SectionSpec, page: PageContext): SettingItem {
-  return {
-    id: spec.id,
-    label: spec.title,
-    currentValue: spec.summary(),
-    submenu: (_current, done) => buildSectionPage(spec, page, done),
-  };
-}
-
-function buildSectionPage(spec: SectionSpec, page: PageContext, done: (value?: string) => void): Component {
-  const items = spec.items();
-  const list = new SettingsList(
-    items,
-    Math.min(items.length + 2, 18),
-    getSettingsListTheme(),
-    (id, newValue) => applyChange(page, id, newValue),
-    () => done(spec.summary()),
-    { enableSearch: true },
-  );
-
-  const header = new Container();
-  header.addChild(new Text(page.theme.fg("accent", page.theme.bold(`‹ ${spec.title}`)), 1, 0));
-
-  const root = new Container();
-  root.addChild(header);
-  root.addChild(list);
-
-  return {
-    render: (width: number) => root.render(width),
-    invalidate: () => root.invalidate(),
-    handleInput: (data: string) => list.handleInput?.(data),
-  };
 }
 
 /** Run the full doctor report in a child process and page its output. */
@@ -241,71 +166,6 @@ async function runDoctorReport(): Promise<string> {
   }
 }
 
-class DoctorPanel implements Component {
-  private lines: string[] = ["Running full doctor…"];
-  private top = 0;
-  private finished = false;
-
-  constructor(private page: PageContext, private close: () => void) {
-    void this.run();
-  }
-
-  private async run(force = false): Promise<void> {
-    if (force) {
-      this.top = 0;
-      this.lines = ["Running full doctor…"];
-      this.finished = false;
-    }
-    try {
-      this.lines = (await doctorReport(force)).split("\n");
-    } catch (error: any) {
-      this.lines = [`doctor failed: ${error?.message ?? error}`];
-    }
-    this.finished = true;
-    this.page.tui?.requestRender?.();
-  }
-
-  invalidate(): void {}
-
-  render(width: number): string[] {
-    const height = Math.min(20, Math.max(1, this.lines.length));
-    const maxTop = Math.max(0, this.lines.length - height);
-    if (this.top > maxTop) this.top = maxTop;
-
-    const header = `${this.page.theme.fg("accent", "⚕ OpenViking doctor")}${this.page.theme.fg("dim", "  ↑↓ scroll · r refresh · esc back")}`;
-    const body = this.lines.slice(this.top, this.top + height);
-    while (body.length < height) body.push("");
-    const end = Math.min(this.top + height, this.lines.length);
-    const position = this.finished
-      ? (this.lines.length > height ? `${this.top + 1}-${end}/${this.lines.length}` : `${this.lines.length} line(s)`)
-      : "running";
-    const footer = this.page.theme.fg("dim", `── ${position} ──`);
-
-    return [header, ...body, footer].map((line) => truncateToWidth(line, width));
-  }
-
-  handleInput(data: string): void {
-    const pageSize = 10;
-    if (matchesKey(data, "escape")) {
-      this.close();
-      return;
-    }
-    if (data === "r") {
-      void this.run(true);
-      this.page.tui?.requestRender?.();
-      return;
-    }
-    if (matchesKey(data, "up") || data === "k") this.top = Math.max(0, this.top - 1);
-    else if (matchesKey(data, "down") || data === "j") this.top += 1;
-    else if (matchesKey(data, "pageUp")) this.top = Math.max(0, this.top - pageSize);
-    else if (matchesKey(data, "pageDown")) this.top += pageSize;
-    else if (matchesKey(data, "home")) this.top = 0;
-    else if (matchesKey(data, "end")) this.top = Number.MAX_SAFE_INTEGER;
-    else return;
-    this.page.tui?.requestRender?.();
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Sections
 // ---------------------------------------------------------------------------
@@ -330,26 +190,6 @@ function sessionSection(page: PageContext): SectionSpec {
         description:
           "Flush pending writes and commit this session, so OpenViking extracts long-term memory now " +
           "instead of waiting for the automatic threshold.",
-        submenu: (_current, done) => {
-          // Close before the network call. A bare Text has no handleInput and
-          // SettingsList forwards every key to it, so keeping the submenu open
-          // would trap the user until the commit (and takeover polling) ends.
-          queueMicrotask(() => done());
-          page.ctx?.ui?.notify("OpenViking: committing…", "info");
-          void page.opts.onCommit()
-            .then((result) => {
-              page.ctx?.ui?.notify(
-                result.ok
-                  ? `OpenViking: committed${result.detail ? ` (${result.detail})` : ""}`
-                  : `OpenViking: commit failed${result.detail ? ` — ${result.detail}` : ""}`,
-                result.ok ? "info" : "error",
-              );
-            })
-            .catch((error) => {
-              page.ctx?.ui?.notify(`OpenViking: commit failed — ${error?.message ?? error}`, "error");
-            });
-          return new Text("");
-        },
       },
     ]),
   };
@@ -387,14 +227,14 @@ function captureSection(page: PageContext): SectionSpec {
         id: "commitTokenThreshold",
         label: "auto-commit at",
         currentValue: String(config.commitTokenThreshold),
-        submenu: numericSubmenu([10000, 20000, 30000, 50000, 100000], "tokens"),
+        presets: numericSubmenu([10000, 20000, 30000, 50000, 100000], "tokens"),
         description: "Synced token pressure that triggers an automatic commit (memory extraction).",
       },
       {
         id: "commitKeepRecentCount",
         label: "keep recent after commit",
         currentValue: String(config.commitKeepRecentCount),
-        submenu: numericSubmenu([3, 5, 10, 20], "messages"),
+        presets: numericSubmenu([3, 5, 10, 20], "messages"),
         description: "How many recent messages stay in the live session after a commit.",
       },
     ]),
@@ -412,28 +252,28 @@ function recallSection(page: PageContext): SectionSpec {
         id: "recallTokenBudget",
         label: "injection token budget",
         currentValue: String(config.recallTokenBudget),
-        submenu: numericSubmenu([500, 1000, 2000, 3000, 4000, 8000], "tokens"),
+        presets: numericSubmenu([500, 1000, 2000, 3000, 4000, 8000], "tokens"),
         description: "Token budget for the <openviking-context> block injected with each prompt.",
       },
       {
         id: "recallLimit",
         label: "result quota",
         currentValue: String(config.recallLimit),
-        submenu: numericSubmenu([3, 6, 10, 15, 20, 30], "results"),
+        presets: numericSubmenu([3, 6, 10, 15, 20, 30], "results"),
         description: "How many memories recall asks for. Each coding category keeps its own slot.",
       },
       {
         id: "scoreThreshold",
         label: "minimum score",
         currentValue: String(config.scoreThreshold),
-        submenu: numericSubmenu([0.2, 0.35, 0.5, 0.65, 0.8]),
+        presets: numericSubmenu([0.2, 0.35, 0.5, 0.65, 0.8]),
         description: "Minimum similarity for a memory to be recalled. Higher means fewer, sharper matches.",
       },
       {
         id: "recallMaxContentChars",
         label: "abstract length cap",
         currentValue: String(config.recallMaxContentChars),
-        submenu: numericSubmenu([200, 500, 1000, 2000, 4000], "chars"),
+        presets: numericSubmenu([200, 500, 1000, 2000, 4000], "chars"),
         description: "Per-result character cap for the abstracts shown to the model.",
       },
       {
@@ -447,7 +287,7 @@ function recallSection(page: PageContext): SectionSpec {
         id: "minQueryLength",
         label: "skip prompts shorter than",
         currentValue: String(config.minQueryLength),
-        submenu: numericSubmenu([1, 3, 5, 10, 20], "chars"),
+        presets: numericSubmenu([1, 3, 5, 10, 20], "chars"),
         description: "Prompts shorter than this skip the recall search entirely.",
       },
       {
@@ -490,35 +330,35 @@ function contextSection(page: PageContext): SectionSpec {
         id: "takeoverTokenThreshold",
         label: "takeover at",
         currentValue: String(config.takeoverTokenThreshold),
-        submenu: numericSubmenu([10000, 20000, 30000, 50000, 100000], "tokens"),
+        presets: numericSubmenu([10000, 20000, 30000, 50000, 100000], "tokens"),
         description: "Synced token pressure required before takeover advances the context boundary.",
       },
       {
         id: "takeoverKeepRecentTurns",
         label: "keep recent turns",
         currentValue: String(config.takeoverKeepRecentTurns),
-        submenu: numericSubmenu([1, 2, 3, 5, 8], "turns"),
+        presets: numericSubmenu([1, 2, 3, 5, 8], "turns"),
         description: "Recent user turns kept at full fidelity once takeover is active.",
       },
       {
         id: "takeoverOverviewBudget",
         label: "overview budget",
         currentValue: String(config.takeoverOverviewBudget),
-        submenu: numericSubmenu([1000, 2000, 3000, 5000, 8000], "tokens"),
+        presets: numericSubmenu([1000, 2000, 3000, 5000, 8000], "tokens"),
         description: "Token budget for the injected archive overview message.",
       },
       {
         id: "profileTokenBudget",
         label: "profile budget",
         currentValue: String(config.profileTokenBudget),
-        submenu: numericSubmenu([2000, 5000, 10000, 20000], "tokens"),
+        presets: numericSubmenu([2000, 5000, 10000, 20000], "tokens"),
         description: "Token budget for the user-profile block injected at session start.",
       },
       {
         id: "resumeContextBudget",
         label: "resume budget",
         currentValue: String(config.resumeContextBudget),
-        submenu: numericSubmenu([8000, 16000, 32000, 64000], "tokens"),
+        presets: numericSubmenu([8000, 16000, 32000, 64000], "tokens"),
         description: "Token budget for the archive overview fetched when resuming a committed session.",
       },
     ]),
@@ -577,7 +417,6 @@ function diagnosticsSection(page: PageContext): SectionSpec {
           currentValue: "enter",
           description:
             "Check the environment, server connection, configuration sources and local activity, then show the report here.",
-          submenu: (_current, done) => new DoctorPanel(page, done),
         },
         infoItem("diagServer", "server", `${status} ${snapshot.endpoint}`),
         infoItem("diagAuth", "authentication", config.authMode || "api_key"),
@@ -619,28 +458,28 @@ function advancedSection(page: PageContext): SectionSpec {
         id: "captureMaxLength",
         label: "capture max turn size",
         currentValue: String(config.captureMaxLength),
-        submenu: numericSubmenu([8000, 16000, 24000, 48000, 96000], "chars"),
+        presets: numericSubmenu([8000, 16000, 24000, 48000, 96000], "chars"),
         description: "Upper bound on a single captured turn.",
       },
       {
         id: "captureToolMaxChars",
         label: "tool output cap",
         currentValue: String(config.captureToolMaxChars),
-        submenu: numericSubmenu([100000, 500000, 1000000], "chars"),
+        presets: numericSubmenu([100000, 500000, 1000000], "chars"),
         description: "Guard against pathological tool output; the server still owns normal truncation.",
       },
       {
         id: "takeoverOverviewPollMs",
         label: "overview poll interval",
         currentValue: String(config.takeoverOverviewPollMs),
-        submenu: numericSubmenu([500, 1000, 2000, 5000], "ms"),
+        presets: numericSubmenu([500, 1000, 2000, 5000], "ms"),
         description: "Delay between archive-overview polls after a takeover commit.",
       },
       {
         id: "takeoverOverviewPollMax",
         label: "overview poll attempts",
         currentValue: String(config.takeoverOverviewPollMax),
-        submenu: numericSubmenu([5, 10, 15, 30]),
+        presets: numericSubmenu([5, 10, 15, 30]),
         description: "How many times takeover polls for the archive overview before giving up for this turn.",
       },
       {
@@ -731,7 +570,6 @@ function applyChange(page: PageContext, id: string, newValue: string): void {
     const disabled = newValue === "off";
     page.opts.recallDisabled = disabled;
     page.opts.onRecallToggle(disabled);
-    page.refreshHeader();
     return;
   }
 
@@ -744,24 +582,11 @@ function applyChange(page: PageContext, id: string, newValue: string): void {
       "warning",
     );
   }
-  page.refreshHeader();
 }
 
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
-
-function headerText(opts: VikingSettingsOptions, theme: any): string {
-  const snapshot = opts.snapshot;
-  const dot = snapshot.starting
-    ? theme.fg("warning", "◌ starting")
-    : snapshot.connected
-      ? theme.fg("success", "● connected")
-      : theme.fg("error", "○ disconnected");
-  const session = snapshot.sessionId ? `${snapshot.sessionId.slice(0, 12)}…` : "no session";
-  const injection = opts.recallDisabled ? theme.fg("warning", "injection off") : theme.fg("success", "injection on");
-  return `${dot} ${theme.fg("dim", `session ${session} · v${EXTENSION_VERSION} ·`)} ${injection}`;
-}
 
 function nonTuiSummary(opts: VikingSettingsOptions): string {
   const snapshot = opts.snapshot;
@@ -771,64 +596,51 @@ function nonTuiSummary(opts: VikingSettingsOptions): string {
   } | injection: ${opts.recallDisabled ? "off" : "on"} | pending: ${snapshot.pendingCount}`;
 }
 
-export async function openVikingSettings(ctx: any, opts: VikingSettingsOptions): Promise<void> {
-  if (ctx?.mode !== "tui" || typeof ctx.ui?.custom !== "function") {
+export async function openVikingSettings(ctx: ExtensionContext, opts: VikingSettingsOptions): Promise<void> {
+  if (!ctx?.hasUI || typeof ctx.ui?.select !== "function") {
     ctx?.ui?.notify(nonTuiSummary(opts), "info");
     return;
   }
 
-  await ctx.ui.custom((tui: any, theme: any, _keybindings: any, done: (value: undefined) => void) => {
-    const statusLine = new Text("");
-    const refreshHeader = () => {
-      statusLine.setText(headerText(opts, theme));
-      tui?.requestRender?.();
-    };
+  const page: PageContext = { ctx, opts };
+  const sections = [sessionSection(page), captureSection(page), recallSection(page),
+    contextSection(page), interfaceSection(page), diagnosticsSection(page), advancedSection(page)];
 
-    const page: PageContext = { ctx, opts, theme, tui, refreshHeader };
-    refreshHeader();
+  while (true) {
+    const labels = sections.map((section) => `${section.title} · ${section.summary()}`);
+    const selected = await ctx.ui.select(`OpenViking v${EXTENSION_VERSION} · ${nonTuiSummary(opts)}`, labels);
+    const section = sections[labels.indexOf(selected)];
+    if (!section) return;
 
-    const sections = [
-      sessionSection(page),
-      captureSection(page),
-      recallSection(page),
-      contextSection(page),
-      interfaceSection(page),
-      diagnosticsSection(page),
-      advancedSection(page),
-    ];
+    while (true) {
+      const items = section.items();
+      const itemLabels = items.map((item) => `${item.label} · ${item.currentValue}`);
+      const selectedItem = await ctx.ui.select(section.title, itemLabels);
+      const item = items[itemLabels.indexOf(selectedItem)];
+      if (!item) break;
 
-    const items = sections.map((section) => sectionItem(section, page));
-
-    const list = new SettingsList(
-      items,
-      items.length + 2,
-      getSettingsListTheme(),
-      () => {}, // sections own their changes
-      () => done(undefined),
-      { enableSearch: true },
-    );
-
-    const header = new Container();
-    header.addChild(new Text(theme.fg("accent", theme.bold("⚡ OpenViking Settings")), 1, 0));
-    header.addChild(statusLine);
-
-    const rule = {
-      render: (width: number) => [theme.fg("border", "─".repeat(Math.max(0, width)))],
-      invalidate() {},
-    };
-
-    const root = new Container();
-    root.addChild(header);
-    root.addChild(rule);
-    root.addChild(withHint(list, theme, "  ↑↓ move · Enter opens · type to filter · Esc back"));
-
-    return {
-      render: (width: number) => root.render(width),
-      invalidate: () => root.invalidate(),
-      handleInput: (data: string) => {
-        list.handleInput?.(data);
-        tui.requestRender();
-      },
-    };
-  });
+      if (item.id === "commitNow") {
+        ctx.ui.notify("OpenViking: committing…", "info");
+        void opts.onCommit().then((result) => ctx.ui.notify(
+          result.ok ? `OpenViking: committed${result.detail ? ` (${result.detail})` : ""}`
+            : `OpenViking: commit failed${result.detail ? ` — ${result.detail}` : ""}`,
+          result.ok ? "info" : "error",
+        )).catch((error: unknown) => ctx.ui.notify(`OpenViking: commit failed — ${error instanceof Error ? error.message : String(error)}`, "error"));
+        continue;
+      }
+      if (item.id === "doctor") {
+        ctx.ui.notify("OpenViking: running doctor…", "info");
+        const report = await doctorReport();
+        await ctx.ui.select("OpenViking doctor · Esc to go back", report.split("\n").map((line) => line || " "));
+        continue;
+      }
+      const values = item.values ?? (item.presets && presetsWithCurrent(item.currentValue, item.presets).map(String));
+      if (!values) {
+        if (item.description) ctx.ui.notify(item.description, "info");
+        continue;
+      }
+      const value = await ctx.ui.select(`${item.label} · ${item.description ?? ""}`, values);
+      if (value !== undefined && value !== item.currentValue) applyChange(page, item.id, value);
+    }
+  }
 }
